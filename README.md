@@ -8,7 +8,7 @@ FOW で中身(リンク / 文字列)を表示して「コピー / ブラウザ�
 - permissions `["fow.widget", "mute.words"]`
 - 全画面アクションバーのボタン(v0.9): `actions[].slot = "viewer.overlay"` を 1 つ宣言(`toggle` / 「QR コード検出」/ `qr_code_scanner`)
   + **初期状態 `auto: true`**(v0.14。下の「ボタンの初期状態」)
-- 依存: `image`(PNG / JPEG 復号)+ `rqrr`(QR 検出・復号)。ネットワークは使わない。
+- 依存: `image`(PNG / JPEG 復号)+ `rxing`(ZXing の移植、QR 検出・復号。0.2.3 から。角の丸い QR・点の QR も読める)。ネットワークは使わない。
 
 ## このリポジトリの形(`rasq` ワークスペース)
 
@@ -44,7 +44,7 @@ dist/                rasq build --raw --no-sign の出力(.rspkg と生の .wasm
 ```
 ホスト                                   プラグイン
 viewer.open {token, mimeType, width,     → base64 を復号 → 輝度化(整数)→ 長辺 1024 を超えるときだけ縮小
-             height, bytesB64}             → rqrr で検出 → 枠を width/height 画素系に戻す
+             height, bytesB64}             → rxing で検出 → 枠を width/height 画素系に戻す
                                          ← {root: Stack[ Box(qr-0, left/top/width/height, on.tap = qr.0), … ]}
                                             (QR が無い / 画像でない / bytesB64 が無い → {})
 枠をタップ → call("qr.0")                → fow.open「QR コード」(+ viewer.overlay.set で選択枠を黄色に)
@@ -93,8 +93,8 @@ viewer.close {token}                     → FOW を閉じて状態を捨てる 
 ```sh
 rasq check                 # wasm32 ビルド → export 検査 → plugin.manifest 往復 → スキーマ / 登録簿 → cargo test
 rasq test                  # cargo test だけ
-rasq build --raw --no-sign # dist/sample.media-fullscreen-0.2.2.rspkg と dist/media_fullscreen_plugin.wasm
-rasq inspect dist/sample.media-fullscreen-0.2.2.rspkg
+rasq build --raw --no-sign # dist/sample.media-fullscreen-0.2.3.rspkg と dist/media_fullscreen_plugin.wasm
+rasq inspect dist/sample.media-fullscreen-0.2.3.rspkg
 ```
 
 ```
@@ -106,9 +106,9 @@ plugins/media-fullscreen-plugin:
 $ cargo test
 ... test result: ok. 10 passed; 0 failed
 
-$ rasq inspect dist/sample.media-fullscreen-0.2.2.rspkg
+$ rasq inspect dist/sample.media-fullscreen-0.2.3.rspkg
 bundle: rasq.bundle/1 sdk 0.1.0
-root:   sample.media-fullscreen 0.2.2 (mediaViewer)
+root:   sample.media-fullscreen 0.2.3 (mediaViewer)
 files:  bundle.json / manifest.json / media_fullscreen_plugin.wasm / SHA512SUMS
 目次と中身: ok
 ```
@@ -156,7 +156,7 @@ rasq call media-fullscreen-plugin viewer.open --args @/tmp/open.json \
 
 ## 掲載(審査)に出す
 
-`rasq build` が出す `dist/sample.media-fullscreen-0.2.2.rspkg` が**そのまま掲載できる形**
+`rasq build` が出す `dist/sample.media-fullscreen-0.2.3.rspkg` が**そのまま掲載できる形**
 (zstd tar + `bundle.json` `rasq.bundle/1` + `SHA512SUMS`)。
 
 ```sh

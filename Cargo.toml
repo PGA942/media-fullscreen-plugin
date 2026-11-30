@@ -4,6 +4,9 @@ resolver = "2"
 members = [
     "plugins/media-fullscreen-plugin",
 ]
+# third_party/rxing(写し)は一員にしない: 一員だと `cargo build` で既定の機能でも作られ、機能が合わさってプラグインの wasm に
+# wasm-bindgen の import が入る(rasq check が通らない)。`rasq new` でこのファイルが作り直されたら、この行を足し直す。
+exclude = ["third_party"]
 
 [profile.release]
 opt-level = "s"
