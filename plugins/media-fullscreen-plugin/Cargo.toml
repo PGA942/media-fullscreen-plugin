@@ -1,6 +1,6 @@
 [package]
 name = "media-fullscreen-plugin"
-version = "0.2.2"
+version = "0.2.3"
 edition = "2021"
 license = "MIT"
 description = "全画面ビューワーの画像から QR コードを見つけて枠を重ね、タップでコピー / 開く / ミュート"
@@ -13,7 +13,8 @@ rasq-plugin-kit = { path = "../../kit" }
 base64 = "0.22"
 # PNG / JPEG のデコードだけ(wasm サイズを抑えるため default-features は切る)
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
-rqrr = "0.11.0"
+# QR の検出・復号 (0.2.3): ZXing の移植。wasm32 で時計を読んで panic する所だけ直した写し(third_party/README.md)。
+rxing = { path = "../../third_party/rxing", version = "0.9.4", default-features = false, features = ["qrcode", "decoders", "multi_barcode_readers", "encoding_rs"] }
 
 [dev-dependencies]
 qrcode = { version = "0.14.1", default-features = false }

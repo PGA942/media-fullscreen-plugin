@@ -5,7 +5,7 @@
 //! | 項目 | 入口 |
 //! |---|---|
 //! | マニフェスト | `plugin.manifest` |
-//! | 全画面が開いた(画像 bytes 付き) | `viewer.open` → `image` で復号 → `rqrr` で検出 → `{root: Stack[Box…]}` |
+//! | 全画面が開いた(画像 bytes 付き) | `viewer.open` → `image` で復号 → `rxing` で検出 → `{root: Stack[Box…]}` |
 //! | 枠タップ | `qr.<i>` → FOW「QR コード」(`fow.open`)+ 選択枠を `viewer.overlay.set` で強調 |
 //! | FOW のボタン | `qr.copy` / `qr.browser` / `qr.mute` / `qr.close` → `clipboard.set` / `url.open` / `mute.add` / `fow.close`(+ `toast`) |
 //! | 全画面が閉じた | `viewer.close` → FOW を閉じて状態を捨てる |
@@ -194,31 +194,97 @@ fn detect_codes(luma: image::GrayImage, out_w: f64, out_h: f64) -> Vec<Detected>
     let sx = out_w / dw as f64;
     let sy = out_h / dh as f64;
 
-    let mut prepared = rqrr::PreparedImage::prepare(luma);
+    // rxing(ZXing の移植)で探す: ファインダーの中心を 1:1:3:1:1 の並びで見つけるので、角の丸い QR・点の QR でも読める
+    // (前の rqrr は角の位置で枠を決めていたので、角が丸いと読めなかった、ユーザー指摘 2026-11-30)。
     let mut out = Vec::new();
-    for grid in prepared.detect_grids() {
+    for found in find_qr(luma.as_raw().clone(), dw, dh) {
         if out.len() >= MAX_CODES {
             break;
         }
-        let Ok((_meta, text)) = grid.decode() else { continue };
-        if text.is_empty() {
+        let (text, pts) = found;
+        if text.is_empty() || pts.len() < 3 {
             continue;
         }
-        let xs = grid.bounds.iter().map(|p| p.x as f64);
-        let ys = grid.bounds.iter().map(|p| p.y as f64);
-        let (min_x, max_x) = xs.fold((f64::MAX, f64::MIN), |(lo, hi), v| (lo.min(v), hi.max(v)));
-        let (min_y, max_y) = ys.fold((f64::MAX, f64::MIN), |(lo, hi), v| (lo.min(v), hi.max(v)));
-        let left = (min_x * sx).clamp(0.0, out_w);
-        let top = (min_y * sy).clamp(0.0, out_h);
-        let right = (max_x * sx).clamp(0.0, out_w);
-        let bottom = (max_y * sy).clamp(0.0, out_h);
+        // 返るのはファインダーの中心 3 つ(左下・左上・右上)と合わせ点。角は、中心から 3.5 モジュール外。モジュールの大きさは
+        // 左上のファインダーの中心から左へ、黒(中心の半分 1.5)・白(1)・黒(1)の長さで測る(角が丸くても、中心を通る行は同じ)。
+        let finders = &pts[..3];
+        let (min_x, max_x) = finders.iter().fold((f64::MAX, f64::MIN), |(lo, hi), p| (lo.min(p.0), hi.max(p.0)));
+        let (min_y, max_y) = finders.iter().fold((f64::MAX, f64::MIN), |(lo, hi), p| (lo.min(p.1), hi.max(p.1)));
+        let span = (max_x - min_x).max(max_y - min_y);
+        let pad = module_size(&luma, finders[1].0, finders[1].1, span).map_or(span * QR_CORNER_PAD, |m| m * 3.5);
+        let left = ((min_x - pad) * sx).clamp(0.0, out_w);
+        let top = ((min_y - pad) * sy).clamp(0.0, out_h);
+        let right = ((max_x + pad) * sx).clamp(0.0, out_w);
+        let bottom = ((max_y + pad) * sy).clamp(0.0, out_h);
         let (bw, bh) = (right - left, bottom - top);
         if bw < 1.0 || bh < 1.0 {
+            continue;
+        }
+        if out.iter().any(|d: &Detected| d.text == text && (d.left - left.round()).abs() < bw / 2.0) {
             continue;
         }
         out.push(Detected { text, left: left.round(), top: top.round(), width: bw.round(), height: bh.round() });
     }
     out
+}
+
+/// ファインダーの中心から QR の角までの広げ方(中心どうしの広がりに対する割合。版 1 で約 0.25、版が上がるほど小さい)。
+const QR_CORNER_PAD: f64 = 0.22;
+
+/// ファインダーの中心 ([cx], [cy]) から左へたどって、モジュールの大きさ(画素)を測る。中心の黒(1.5)・白(1)・黒(1)の
+/// 3 つの長さから。測れなければ None。
+fn module_size(luma: &image::GrayImage, cx: f64, cy: f64, span: f64) -> Option<f64> {
+    let (w, h) = luma.dimensions();
+    let (x0, y) = (cx.round() as i64, cy.round() as i64);
+    if y < 0 || y >= h as i64 || x0 < 0 || x0 >= w as i64 {
+        return None;
+    }
+    let reach = (span * 0.6).max(8.0) as i64;
+    let row: Vec<u8> = (0..reach).map(|d| x0 - d).take_while(|x| *x >= 0).map(|x| luma.get_pixel(x as u32, y as u32).0[0]).collect();
+    let (lo, hi) = row.iter().fold((255u8, 0u8), |(lo, hi), v| (lo.min(*v), hi.max(*v)));
+    if hi.saturating_sub(lo) < 40 {
+        return None;
+    }
+    let th = (lo as u16 + hi as u16) / 2;
+    let mut runs = [0usize; 3];
+    let mut i = 0;
+    for v in row {
+        let dark = (v as u16) < th;
+        let want_dark = i != 1;
+        if dark == want_dark {
+            runs[i] += 1;
+        } else {
+            i += 1;
+            if i >= 3 {
+                break;
+            }
+            runs[i] = 1;
+        }
+    }
+    if i < 2 || runs.iter().any(|r| *r == 0) {
+        return None;
+    }
+    Some((runs[0] + runs[1] + runs[2]) as f64 / 3.5)
+}
+
+/// 輝度([w] × [h])から QR を探す: 複数をまとめて探し、見つからなければ 1 つを念入りに(反転した QR も)。戻り = (文字, 点)。
+fn find_qr(luma: Vec<u8>, w: u32, h: u32) -> Vec<(String, Vec<(f64, f64)>)> {
+    use rxing::common::HybridBinarizer;
+    use rxing::multi::MultipleBarcodeReader;
+    use rxing::{BinaryBitmap, DecodeHints, Luma8LuminanceSource, Reader};
+    let to_out = |r: &rxing::RXingResult| (r.getText().to_string(), r.getPoints().iter().map(|p| (p.x as f64, p.y as f64)).collect::<Vec<_>>());
+    let hints = DecodeHints { TryHarder: Some(true), AlsoInverted: Some(true), ..Default::default() };
+    let Ok(source) = Luma8LuminanceSource::new(luma, w, h) else { return vec![] };
+    let mut bitmap = BinaryBitmap::new(HybridBinarizer::new(source));
+    if let Ok(found) = rxing::multi::qrcode::QRCodeMultiReader::default().decode_multiple_with_hints(&mut bitmap, &hints) {
+        if !found.is_empty() {
+            return found.iter().map(to_out).collect();
+        }
+    }
+    match rxing::qrcode::QRCodeReader::default().decode_with_hints(&mut bitmap, &hints) {
+        Ok(r) => vec![to_out(&r)],
+        Err(_) => vec![],
+    }
 }
 
 /// 重ねる RRL: `Stack` の子に QR ごとの `Box`(`left/top/width/height`、`on.tap = qr.<i>`)。
@@ -842,5 +908,63 @@ mod tests {
         assert!(call_native("qr.browser", json!({})).is_err());
         assert!(!take_host_log().iter().any(|(f, _)| f == "url.open"));
         call_native("viewer.close", json!({"token": "tok-1"})).unwrap();
+    }
+
+    /// 角の丸い QR(ファインダーの外枠・中の四角の角が丸い、データは丸い点)も読む(rxing に替えた理由、ユーザー指摘 2026-11-30)。
+    #[test]
+    fn rounded_qr_is_detected() {
+        let _g = lock();
+        let code = qrcode::QrCode::new(URL.as_bytes()).unwrap();
+        let n = code.width() as i64;
+        let colors = code.to_colors();
+        let (m, ox, oy) = (10i64, 60i64, 50i64);
+        let size = (n * m + ox * 2) as u32;
+        let mut canvas = ImageBuffer::from_pixel(size, size, Rgba([255u8, 255, 255, 255]));
+        let dark = Rgba([15u8, 15, 25, 255]);
+        // 角の丸い四角(モジュール単位の (x, y, w, h)、丸み r モジュール)の中か。
+        let in_round = |px: f64, py: f64, x: f64, y: f64, w: f64, h: f64, r: f64| -> bool {
+            if px < x || py < y || px >= x + w || py >= y + h {
+                return false;
+            }
+            let cx = px.clamp(x + r, x + w - r);
+            let cy = py.clamp(y + r, y + h - r);
+            (px - cx).powi(2) + (py - cy).powi(2) <= r * r
+        };
+        let finders = [(0i64, 0i64), (n - 7, 0), (0, n - 7)];
+        let in_finder = |x: i64, y: i64| finders.iter().any(|(fx, fy)| x >= *fx && x < fx + 7 && y >= *fy && y < fy + 7);
+        for py in 0..size as i64 {
+            for px in 0..size as i64 {
+                let (mx, my) = ((px - ox) as f64 / m as f64, (py - oy) as f64 / m as f64);
+                let mut on = false;
+                for (fx, fy) in finders {
+                    let (fx, fy) = (fx as f64, fy as f64);
+                    let ring = in_round(mx, my, fx, fy, 7.0, 7.0, 2.2) && !in_round(mx, my, fx + 1.0, fy + 1.0, 5.0, 5.0, 1.4);
+                    let stone = in_round(mx, my, fx + 2.0, fy + 2.0, 3.0, 3.0, 1.2);
+                    on |= ring || stone;
+                }
+                let (x, y) = (mx.floor() as i64, my.floor() as i64);
+                if !on && x >= 0 && y >= 0 && x < n && y < n && !in_finder(x, y) && colors[(y * n + x) as usize] == qrcode::Color::Dark {
+                    // 点のモジュール(半径 0.45)。
+                    on = (mx - x as f64 - 0.5).powi(2) + (my - y as f64 - 0.5).powi(2) <= 0.45 * 0.45;
+                }
+                if on {
+                    canvas.put_pixel(px as u32, py as u32, dark);
+                }
+            }
+        }
+        let b64 = png_b64(&image::DynamicImage::ImageRgba8(canvas));
+        let args = json!({"token": "tok-r", "url": "x", "mimeType": "image/png", "width": size, "height": size, "bytesB64": b64});
+        let res = call_native("viewer.open", args).unwrap();
+        let p = &res["root"]["c"][0]["p"];
+        assert!(p.is_object(), "rounded QR must be detected: {res}");
+        let tol = 12.0;
+        for (name, got, want) in [
+            ("left", p["left"].as_f64().unwrap(), ox as f64),
+            ("top", p["top"].as_f64().unwrap(), oy as f64),
+            ("width", p["width"].as_f64().unwrap(), (n * m) as f64),
+        ] {
+            assert!((got - want).abs() <= tol, "{name}: got {got}, want {want} ±{tol} (box {p})");
+        }
+        call_native("viewer.close", json!({"token": "tok-r"})).unwrap();
     }
 }
