@@ -512,6 +512,65 @@ pub mod host {
         }
         host_call("media.editor.open", a)
     }
+    /// `web.open {token, url, title?}`(v0.27、権限 `web.open`、docs/slots.md §2.15): `url` を RASQ の Web カラムで開く。
+    /// `https` で、ホストがマニフェストの `web.hosts` にあること(外れたら `E01`)。成功なら `value.surface` に Web カラムの id。
+    /// プラグインはページの中身にも URL にも触れない。届くのは `call("web.event", {surface, type})` だけ。
+    pub fn web_open(token: &str, url: &str, title: Option<&str>) -> Value {
+        let mut a = json!({"token": token, "url": url});
+        if let Some(t) = title {
+            a["title"] = json!(t);
+        }
+        host_call("web.open", a)
+    }
+    /// `web.navigate {surface, url}`(v0.27): 開いている Web カラムで別の URL を開き直す(条件は `web_open` と同じ)。
+    pub fn web_navigate(surface: &str, url: &str) -> Value {
+        host_call("web.navigate", json!({"surface": surface, "url": url}))
+    }
+    /// `web.close {surface}`(v0.27): 自分が開いた Web カラムを閉じる。
+    pub fn web_close(surface: &str) -> Value {
+        host_call("web.close", json!({"surface": surface}))
+    }
+    /// `web.read {surface, prompt, region?}`(v0.27、権限 `web.read`、docs/slots.md §2.16): 画面の文字を読む。
+    /// 受け付けたら `value.requestId` がすぐ返り、ホストが利用者に聞く。答えは後から
+    /// `call("web.event", {surface, type: "read", requestId, text, blocks?})`(断られたら `error: {code: "E01"}`)で届く。
+    /// `region` = `(x, y, width, height)`(ページの座標、CSS の画素)。
+    pub fn web_read(surface: &str, prompt: &str, region: Option<(f64, f64, f64, f64)>) -> Value {
+        let mut a = json!({"surface": surface, "prompt": prompt});
+        if let Some((x, y, w, h)) = region {
+            a["region"] = json!({"x": x, "y": y, "width": w, "height": h});
+        }
+        host_call("web.read", a)
+    }
+    /// `web.fill {surface, fields: [{selector, value}]}`(v0.28、権限 `web.fill`、docs/slots.md §2.17): 入力欄に値を入れるだけ
+    /// (送信・クリックはしない)。受け付けたら `value.requestId` がすぐ返り、答えは後から
+    /// `call("web.event", {surface, type: "fill", requestId, filled})`(`filled` = 入った欄の数。ページの中身は返さない)。
+    pub fn web_fill(surface: &str, fields: &[(&str, &str)]) -> Value {
+        let fields: Vec<Value> = fields.iter().map(|(s, v)| json!({"selector": s, "value": v})).collect();
+        host_call("web.fill", json!({"surface": surface, "fields": fields}))
+    }
+    /// `ocr.read {media: {bytesB64, mimeType}, langs?}`(v0.27、権限 `ocr`): 画像の文字を端末の中で読む。
+    /// 受け付けたら `value.requestId` がすぐ返り、答えは後から `call("ocr.result", {requestId, blocks, engine})`
+    /// (`blocks` = `[{text, rect, confidence}]`、rect は画像の画素。読めなければ `{requestId, error}`)で届く。
+    pub fn ocr_read(bytes_b64: &str, mime: &str, langs: Option<&[&str]>) -> Value {
+        let mut a = json!({"media": {"bytesB64": bytes_b64, "mimeType": mime}});
+        if let Some(l) = langs {
+            a["langs"] = json!(l);
+        }
+        host_call("ocr.read", a)
+    }
+}
+
+/// URL のクエリの値を符号化する(RFC 3986 の非予約文字 `A-Z a-z 0-9 - . _ ~` のほかは `%XX`、UTF-8)。
+/// Web Intent の `text` などに使う(`web.open` / `web.navigate` / `url.open` の URL を組むとき)。
+pub fn query_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => out.push(b as char),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -624,6 +683,38 @@ pub fn manifest(id: &str, name: &str, version: &str, kind: &str, description: &s
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn query_encode_keeps_unreserved_and_escapes_the_rest() {
+        assert_eq!(query_encode("abc-._~XYZ019"), "abc-._~XYZ019");
+        assert_eq!(query_encode("a b&c=d#e?f/g+h"), "a%20b%26c%3Dd%23e%3Ff%2Fg%2Bh");
+        assert_eq!(query_encode("日本\n"), "%E6%97%A5%E6%9C%AC%0A");
+        assert_eq!(query_encode(""), "");
+    }
+
+    #[test]
+    fn web_and_ocr_host_fns_send_the_documented_args() {
+        take_host_log();
+        host::web_open("t", "https://x.com/compose/post", Some("X"));
+        host::web_navigate("s1", "https://x.com/intent/post?text=a");
+        host::web_close("s1");
+        host::web_read("s1", "なぜ", Some((0.0, 10.0, 100.0, 50.0)));
+        host::ocr_read("QUJD", "image/png", Some(&["ja", "en"]));
+        host::web_fill("s1", &[("textarea[name=text]", "本文")]);
+        let log = take_host_log();
+        assert_eq!(log[5], ("web.fill".to_string(), json!({"surface": "s1", "fields": [{"selector": "textarea[name=text]", "value": "本文"}]})));
+        assert_eq!(log[0], ("web.open".to_string(), json!({"token": "t", "url": "https://x.com/compose/post", "title": "X"})));
+        assert_eq!(log[1], ("web.navigate".to_string(), json!({"surface": "s1", "url": "https://x.com/intent/post?text=a"})));
+        assert_eq!(log[2], ("web.close".to_string(), json!({"surface": "s1"})));
+        assert_eq!(log[3].1["region"], json!({"x": 0.0, "y": 10.0, "width": 100.0, "height": 50.0}));
+        assert_eq!(log[4].1, json!({"media": {"bytesB64": "QUJD", "mimeType": "image/png"}, "langs": ["ja", "en"]}));
+        // 省略できる欄は送らない
+        host::web_open("t", "https://x.com/", None);
+        host::web_read("s", "p", None);
+        host::ocr_read("QQ==", "image/jpeg", None);
+        let log = take_host_log();
+        assert!(log[0].1.get("title").is_none() && log[1].1.get("region").is_none() && log[2].1.get("langs").is_none());
+    }
 
     #[test]
     fn base64_and_svg_data_uri() {
